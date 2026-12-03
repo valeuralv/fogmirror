@@ -102,7 +102,7 @@
     <input id="size" type="range" min="14" max="140" value="48" aria-label="Brush size">
   </div>
 
-  <div id="hint" class="glass">Blow to fog the glass &middot; pinch to draw</div>
+  <div id="hint" class="glass">Open your mouth to fog the glass &middot; pinch to draw</div>
   <div id="flash"></div>
 </section>
 
@@ -111,9 +111,10 @@ import { FilesetResolver, FaceLandmarker, HandLandmarker }
   from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
 
 /* ================= tunables ================= */
-const BLOW_START   = 0.035;  // mic level above the room's noise floor where fog starts
-const BLOW_FULL    = 0.22;   // mic level where fog is at full strength (lower = more sensitive)
-const FOG_STRENGTH = 1.0;    // overall fog build-up speed
+const MOUTH_START  = 0.02;   // mouth opening (relative to face height) where fog starts
+const MOUTH_FULL   = 0.06;   // mouth opening where fog is at full strength (lower = more sensitive)
+const FOG_RADIUS   = 1.0;    // size of the fog puff, as a multiple of your face width
+const FOG_STRENGTH = 1.0;    // opacity / build-up speed (higher = more intense)
 const EVAPORATE    = 0.008;  // how fast fog fades on its own (0 = never)
 const PINCH_ON     = 0.30;   // thumb-index distance / hand size to START drawing
 const PINCH_OFF    = 0.45;   // ...to STOP drawing
@@ -163,6 +164,7 @@ function fogStamp(x, y, r, a) {
   x *= fx; y *= fx; r *= fx;
   const g = fogX.createRadialGradient(x, y, 0, x, y, r);
   g.addColorStop(0, `rgba(255,255,255,${a})`);
+  g.addColorStop(0.55, `rgba(255,255,255,${a * 0.85})`);
   g.addColorStop(1, "rgba(255,255,255,0)");
   fogX.globalCompositeOperation = "source-over";
   fogX.fillStyle = g; fogX.fillRect(x - r, y - r, r * 2, r * 2);
@@ -187,22 +189,11 @@ let analyser, audioBuf, floor = null, level = 0, spaceBlow = false, micStream;
 addEventListener("keydown", e => { if (e.code === "Space") { spaceBlow = true; e.preventDefault(); } });
 addEventListener("keyup",   e => { if (e.code === "Space") spaceBlow = false; });
 
-function readBlow() {
-  if (spaceBlow) return 1;
-  if (!analyser) return 0;
-  analyser.getFloatTimeDomainData(audioBuf);
-  let s = 0; for (let i = 0; i < audioBuf.length; i++) s += audioBuf[i] * audioBuf[i];
-  const rms = Math.sqrt(s / audioBuf.length);
-  level += (rms - level) * 0.35;
-  if (floor === null) floor = level;
-  else if (level < floor * 1.6) floor += (level - floor) * 0.02;   // track the room's quiet level
-  const v = (level - floor - BLOW_START) / (BLOW_FULL - BLOW_START);
-  return Math.max(0, Math.min(1, v));
-}
+function readBlow() { return spaceBlow ? 1 : mouthOpen; }   // fog comes from your open mouth, not the mic
 
 /* ---------- tracking ---------- */
 let face, hand;
-let mouth = null, faceW = 260, mouthSeen = 0;
+let mouth = null, faceW = 260, mouthSeen = 0, mouthOpen = 0, prevFog = null;
 const hands = [{ pinch: false, pos: null, last: null }, { pinch: false, pos: null, last: null }];
 
 async function loadModels() {
@@ -222,15 +213,19 @@ function track() {
   lastT = video.currentTime;
   const now = performance.now();
 
-  if (frame % 2 === 0) {
+  {
     const r = face.detectForVideo(video, now);
     const lm = r.faceLandmarks && r.faceLandmarks[0];
     if (lm) {
       const m = mapPt({ x: (lm[13].x + lm[14].x) / 2, y: (lm[13].y + lm[14].y) / 2 });
-      mouth = mouth ? { x: mouth.x + (m.x - mouth.x) * 0.4, y: mouth.y + (m.y - mouth.y) * 0.4 } : m;
+      mouth = mouth ? { x: mouth.x + (m.x - mouth.x) * 0.65, y: mouth.y + (m.y - mouth.y) * 0.65 } : m;
       faceW = dist(mapPt(lm[234]), mapPt(lm[454]));
+      const faceH = dist(mapPt(lm[10]), mapPt(lm[152])) || 1;
+      const gap = dist(mapPt(lm[13]), mapPt(lm[14])) / faceH;
+      const target = Math.max(0, Math.min(1, (gap - MOUTH_START) / (MOUTH_FULL - MOUTH_START)));
+      mouthOpen += (target - mouthOpen) * 0.6;
       mouthSeen = now;
-    }
+    } else mouthOpen = 0;
   }
 
   const hr = hand.detectForVideo(video, now);
@@ -259,16 +254,18 @@ function render() {
   frame++;
   try { track(); } catch (e) { console.warn(e); }
 
-  // blowing -> fog follows the mouth
+  // open mouth -> fog follows the mouth, filled in between frames so fast moves leave a solid trail
   const blow = readBlow();
-  if (blow > 0.02) {
-    const m = (performance.now() - mouthSeen < 1500 && mouth) ? mouth : { x: W / 2, y: H / 2 };
-    const R = faceW * (0.5 + blow * 0.35);
-    for (let k = 0; k < 2; k++) {
-      const jx = (Math.random() - .5) * R * 0.5, jy = (Math.random() - .5) * R * 0.5;
-      fogStamp(m.x + jx, m.y + jy, R, (0.02 + 0.09 * blow) * FOG_STRENGTH);
-    }
-  }
+  const m = (performance.now() - mouthSeen < 1500 && mouth) ? mouth : { x: W / 2, y: H / 2 };
+  if (blow > 0.05) {
+    const R = faceW * FOG_RADIUS * (0.7 + blow * 0.3);
+    const from = prevFog || m;
+    const n = Math.max(1, Math.ceil(dist(from, m) / (R * 0.35)));
+    for (let i = 1; i <= n; i++)
+      fogStamp(from.x + (m.x - from.x) * i / n, from.y + (m.y - from.y) * i / n, R, Math.min(1, 0.5 * blow * FOG_STRENGTH));
+    prevFog = { ...m };
+  } else prevFog = null;
+
   // slow evaporation
   if (frame % 6 === 0 && EVAPORATE > 0) {
     fogX.globalCompositeOperation = "destination-out";
