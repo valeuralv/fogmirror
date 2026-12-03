@@ -115,7 +115,7 @@ const MOUTH_START  = 0.02;   // mouth opening (relative to face height) where fo
 const MOUTH_FULL   = 0.06;   // mouth opening where fog is at full strength (lower = more sensitive)
 const FOG_RADIUS   = 1.0;    // size of the fog puff, as a multiple of your face width
 const FOG_STRENGTH = 1.0;    // opacity / build-up speed (higher = more intense)
-const EVAPORATE    = 0.008;  // how fast fog fades on its own (0 = never)
+const EVAPORATE    = 0;      // how fast fog fades on its own (0 = never fades)
 const POINT_FRAMES = 2;      // frames of pointing needed before drawing starts (higher = fewer accidental lines)
 const TINT         = "rgba(242,232,246,0.42)"; // colour of the fog
 /* ============================================ */
@@ -213,8 +213,8 @@ function track() {
   const now = performance.now();
   det++;
 
-  // run ONE model per video frame (alternating) so each frame stays light
-  if (det % 2 === 0) {
+  // run ONE model per video frame: hand on 2 of every 3 frames (smooth drawing), face on the 3rd
+  if (det % 3 === 0) {
     const r = face.detectForVideo(video, now);
     const lm = r.faceLandmarks && r.faceLandmarks[0];
     if (lm) {
@@ -239,8 +239,11 @@ function track() {
     // one finger up = draw: index extended, at least two of the other three fingers curled (thumb ignored)
     // compare each fingertip's distance from the wrist to its knuckle's distance (works at any hand angle)
     const reach = (tip, knuckle) => dist(P(tip), w) / (dist(P(knuckle), w) || 1);
-    const curled = [reach(12, 9), reach(16, 13), reach(20, 17)].filter(r => r < 1.35).length;
-    const pointing = reach(8, 5) > 1.45 && curled >= 2;
+    const curled = [reach(12, 9), reach(16, 13), reach(20, 17)].filter(r => r < 1.5).length;
+    const up = reach(8, 5);
+    // easy to start (finger clearly out, others mostly curled), hard to stop (just keep the index finger out)
+    const pointing = h.pinch ? up > 1.2 : (up > 1.4 && curled >= 2);
+    h.seen = now;
     const p = P(8);                                             // index fingertip
     h.pos = h.pos ? { x: h.pos.x + (p.x - h.pos.x) * 0.55, y: h.pos.y + (p.y - h.pos.y) * 0.55 } : p;
     h.score = Math.max(0, Math.min(POINT_FRAMES + 1, h.score + (pointing ? 1 : -1)));
@@ -252,7 +255,8 @@ function track() {
       h.last = { ...h.pos };
     }
   });
-  hands.forEach((h, i) => { if (!seen.has(i)) { h.score = 0; h.pinch = false; h.last = null; h.pos = null; } });
+  // if tracking blips for a moment, keep the line going instead of breaking it
+  hands.forEach((h, i) => { if (!seen.has(i) && !(h.pinch && now - (h.seen || 0) < 300)) { h.score = 0; h.pinch = false; h.last = null; h.pos = null; } });
   }
 }
 
