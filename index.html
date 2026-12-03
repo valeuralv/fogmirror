@@ -129,7 +129,7 @@ let W, H, fw, fh, fx, fogC, fogX, blurC, blurX, tmpC, tmpX;
 const mk = (w, h) => { const c = document.createElement("canvas"); c.width = w; c.height = h; return c; };
 
 function setupSize() {
-  const s = Math.min(1, 1920 / innerWidth);
+  const s = Math.min(1, 1280 / innerWidth);
   W = Math.round(innerWidth * s); H = Math.round(innerHeight * s);
   cv.width = W; cv.height = H;
   fw = Math.max(2, Math.round(W / 4)); fh = Math.max(2, Math.round(H / 4)); fx = fw / W;
@@ -202,17 +202,19 @@ async function loadModels() {
     try { return await Cls.createFromOptions(fileset, { baseOptions: { modelAssetPath: `${base}/${path}`, delegate: "GPU" }, runningMode: "VIDEO", ...opts }); }
     catch { return await Cls.createFromOptions(fileset, { baseOptions: { modelAssetPath: `${base}/${path}`, delegate: "CPU" }, runningMode: "VIDEO", ...opts }); }
   };
-  face = await make(FaceLandmarker, "face_landmarker/face_landmarker/float16/1/face_landmarker.task", { numFaces: 1 });
-  hand = await make(HandLandmarker, "hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task", { numHands: 2 });
+  face = await make(FaceLandmarker, "face_landmarker/face_landmarker/float16/1/face_landmarker.task", { numFaces: 1, minFaceDetectionConfidence: 0.4, minFacePresenceConfidence: 0.4, minTrackingConfidence: 0.4 });
+  hand = await make(HandLandmarker, "hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task", { numHands: 1, minHandDetectionConfidence: 0.35, minHandPresenceConfidence: 0.35, minTrackingConfidence: 0.35 });
 }
 
-let frame = 0, lastT = -1;
+let frame = 0, lastT = -1, det = 0;
 function track() {
   if (video.currentTime === lastT || video.readyState < 2) return;
   lastT = video.currentTime;
   const now = performance.now();
+  det++;
 
-  {
+  // run ONE model per video frame (alternating) so each frame stays light
+  if (det % 2 === 0) {
     const r = face.detectForVideo(video, now);
     const lm = r.faceLandmarks && r.faceLandmarks[0];
     if (lm) {
@@ -227,6 +229,7 @@ function track() {
     } else mouthOpen = 0;
   }
 
+  else {
   const hr = hand.detectForVideo(video, now);
   const seen = new Set();
   (hr.landmarks || []).forEach((lm, i) => {
@@ -234,10 +237,10 @@ function track() {
     seen.add(i);
     const h = hands[i], P = k => mapPt(lm[k]), w = P(0);
     // one finger up = draw: index extended, at least two of the other three fingers curled (thumb ignored)
-    const ext  = (tip, pip) => dist(P(tip), w) > dist(P(pip), w) * 1.12;
-    const curl = (tip, pip) => dist(P(tip), w) < dist(P(pip), w) * 1.05;
-    const curled = [curl(12, 10), curl(16, 14), curl(20, 18)].filter(Boolean).length;
-    const pointing = ext(8, 6) && curled >= 2;
+    // compare each fingertip's distance from the wrist to its knuckle's distance (works at any hand angle)
+    const reach = (tip, knuckle) => dist(P(tip), w) / (dist(P(knuckle), w) || 1);
+    const curled = [reach(12, 9), reach(16, 13), reach(20, 17)].filter(r => r < 1.35).length;
+    const pointing = reach(8, 5) > 1.45 && curled >= 2;
     const p = P(8);                                             // index fingertip
     h.pos = h.pos ? { x: h.pos.x + (p.x - h.pos.x) * 0.55, y: h.pos.y + (p.y - h.pos.y) * 0.55 } : p;
     h.score = Math.max(0, Math.min(POINT_FRAMES + 1, h.score + (pointing ? 1 : -1)));
@@ -250,6 +253,7 @@ function track() {
     }
   });
   hands.forEach((h, i) => { if (!seen.has(i)) { h.score = 0; h.pinch = false; h.last = null; h.pos = null; } });
+  }
 }
 
 /* ---------- render ---------- */
